@@ -18,11 +18,11 @@ class StubPrinter:
         self.set_calls.append((heater, target))
 
 
-def make_plugin(temperatures, ignore=""):
+def make_plugin(temperatures, ignore="", max_wait=60.0):
     plugin = PSUControl()
     plugin._logger = logging.getLogger("test")
     plugin._printer = StubPrinter(temperatures)
-    plugin.config = dict(idleIgnoreHeaters=ignore, idleTimeoutWaitTemp=50)
+    plugin.config = dict(idleIgnoreHeaters=ignore, idleTimeoutWaitTemp=50, idleTimeoutMaxWait=max_wait)
     plugin._idleIgnoreHeatersArray = [h.strip() for h in ignore.split(",") if h.strip()]
     return plugin
 
@@ -58,3 +58,18 @@ def test_ignoring_a_tool_heater_stops_it_blocking_power_off():
     plugin = make_plugin({"tool0": {"actual": 200, "target": 0}}, ignore="tool0")
 
     assert wait_for_heaters(plugin) is True  # would otherwise wait for it to cool down
+
+
+def test_a_heater_that_never_reads_cool_stops_blocking_after_the_maximum_wait(caplog):
+    # e.g. temperatures frozen at their last value: the wait would otherwise never end.
+    plugin = make_plugin({"tool0": {"actual": 230.5, "target": 0}}, max_wait=0.01)  # 0.6s
+
+    with caplog.at_level(logging.WARNING, logger="test"):
+        assert wait_for_heaters(plugin, timeout=8) is True  # one 5s poll sleep, then the deadline
+    assert "Shutting off PSU anyway" in caplog.text
+
+
+def test_a_maximum_wait_of_zero_keeps_waiting():
+    plugin = make_plugin({"tool0": {"actual": 230.5, "target": 0}}, max_wait=0)
+
+    assert wait_for_heaters(plugin, timeout=7) == "still waiting for a heater after 7s"

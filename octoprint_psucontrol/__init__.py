@@ -31,6 +31,16 @@ except ValueError:
 
 SUPPORTS_LINE_BIAS = KERNEL_VERSION >= (5, 5)
 
+try:
+    OCTOPRINT_MAJOR = int(octoprint.__version__.split(".")[0])
+except (AttributeError, ValueError):
+    OCTOPRINT_MAJOR = 1
+
+# Used when OctoPrint's own temperature autoreport interval can't be read.
+FALLBACK_AUTOREPORT_INTERVAL = 10
+STALE_TEMPERATURE_CHECK_INTERVAL = 15
+REFRESH_TEMPERATURE_TAG = "trigger:plugin.psucontrol.refresh_stale_temperatures"
+
 from octoprint.access.permissions import Permissions
 
 try:
@@ -69,6 +79,10 @@ class PSUControl(octoprint.plugin.StartupPlugin,
         self._configuredGPIOPins = {}
         self._noSensing_isPSUOn = False
         self.isPSUOn = False
+        self._last_temperature_report = time.monotonic()
+        self._last_temperature_refresh = None
+        self._firmware_autoreports_temperature = False
+        self._stale_temperature_thread = None
 
 
     def get_settings_defaults(self):
@@ -105,6 +119,8 @@ class PSUControl(octoprint.plugin.StartupPlugin,
             idleIgnoreCommands = 'M105',
             idleIgnoreHeaters = '',
             idleTimeoutWaitTemp = 50,
+            idleTimeoutMaxWait = 60.0,
+            staleTemperatureTimeout = 5.0,
             turnOnWhenApiUploadPrint = False,
             turnOffWhenError = False
         )
@@ -160,6 +176,10 @@ class PSUControl(octoprint.plugin.StartupPlugin,
         self._check_psu_state_thread = threading.Thread(target=self._check_psu_state)
         self._check_psu_state_thread.daemon = True
         self._check_psu_state_thread.start()
+
+        self._stale_temperature_thread = threading.Thread(target=self._watch_temperature_reports, name="psucontrol-stale-temperatures")
+        self._stale_temperature_thread.daemon = True
+        self._stale_temperature_thread.start()
 
         self._start_idle_timer()
 
@@ -403,6 +423,9 @@ class PSUControl(octoprint.plugin.StartupPlugin,
             else:
                 self._logger.debug("Heater {} already off.".format(heater))
 
+        max_wait = self.config['idleTimeoutMaxWait'] * 60
+        deadline = time.monotonic() + max_wait if max_wait > 0 else None
+
         while True:
             if not self._waitForHeaters:
                 return False
@@ -437,8 +460,103 @@ class PSUControl(octoprint.plugin.StartupPlugin,
                 self._waitForHeaters = False
                 return True
 
+            if deadline is not None and time.monotonic() >= deadline:
+                self._logger.warning("Heaters({}) still reported above {}C after waiting {} minute(s). Shutting off PSU anyway.".format(
+                    ', '.join(heaters_above_waittemp), self.config['idleTimeoutWaitTemp'], self.config['idleTimeoutMaxWait']))
+                self._waitForHeaters = False
+                return True
+
             self._logger.info("Waiting for heaters({}) before shutting off PSU...".format(', '.join(heaters_above_waittemp)))
             time.sleep(5)
+
+
+    # -- Stale temperatures ---------------------------------------------------------------------
+    #
+    # When the firmware autoreports temperatures (M155), OctoPrint stops polling with M105. A
+    # printer reset that OctoPrint doesn't notice (it only recognises an exact "start" line) turns
+    # autoreport off, and OctoPrint's temperatures then freeze at their last values, which can
+    # keep the idle power-off waiting on a "hot" heater forever. While no print is active, ask
+    # for a reading and re-enable autoreport the way OctoPrint itself does on connect.
+
+    def hook_temperatures_received(self, comm_instance, parsed_temperatures, *args, **kwargs):
+        self._last_temperature_report = time.monotonic()
+        return parsed_temperatures
+
+
+    def hook_firmware_capability(self, comm_instance, capability, enabled, *args, **kwargs):
+        if capability == "AUTOREPORT_TEMP":
+            self._firmware_autoreports_temperature = bool(enabled)
+
+
+    def _serial_setting(self, path):
+        # OctoPrint 2 moved the serial settings into its serial connector plugin.
+        if OCTOPRINT_MAJOR >= 2:
+            return self._settings.global_get(["plugins", "serial_connector"] + path)
+        return self._settings.global_get(["serial"] + path)
+
+
+    def _autoreport_temperature_enabled(self):
+        # OctoPrint only sends M155 when its own setting allows it and the firmware reported support.
+        try:
+            allowed = self._serial_setting(["capabilities", "autoreport_temp"]) in valid_boolean_trues
+        except Exception:
+            self._logger.exception("Could not read OctoPrint's autoreport_temp setting")
+            allowed = False
+        return allowed and self._firmware_autoreports_temperature
+
+
+    def _autoreport_temperature_interval(self):
+        try:
+            # Same conversion OctoPrint applies before sending M155 S<interval>.
+            interval = int(float(self._serial_setting(["timeout", "temperatureAutoreport"])))
+            if interval < 0:
+                raise ValueError(interval)
+            return interval
+        except Exception:
+            self._logger.warning("Could not read OctoPrint's temperature autoreport interval. Using {}s".format(FALLBACK_AUTOREPORT_INTERVAL))
+            return FALLBACK_AUTOREPORT_INTERVAL
+
+
+    def _watch_temperature_reports(self):
+        while True:
+            try:
+                self._refresh_stale_temperatures()
+            except Exception:
+                self._logger.exception("Error while checking for stale temperatures")
+
+            timeout = self.config['staleTemperatureTimeout'] * 60
+            if timeout > 0:
+                time.sleep(min(STALE_TEMPERATURE_CHECK_INTERVAL, max(1.0, timeout / 4)))
+            else:
+                time.sleep(STALE_TEMPERATURE_CHECK_INTERVAL)
+
+
+    def _refresh_stale_temperatures(self):
+        timeout = self.config['staleTemperatureTimeout'] * 60
+        if timeout <= 0:
+            return False
+
+        # Connected, and no print running, paused, pausing or cancelling.
+        if not self._printer.is_ready():
+            return False
+
+        now = time.monotonic()
+        age = now - self._last_temperature_report
+        if age < timeout:
+            return False
+
+        if self._last_temperature_refresh is not None and now - self._last_temperature_refresh < timeout:
+            return False
+        self._last_temperature_refresh = now
+
+        commands = ["M105"]
+        if self._autoreport_temperature_enabled():
+            commands.append("M155 S{}".format(self._autoreport_temperature_interval()))
+
+        self._logger.warning("No temperature report from the printer for {:.0f}s while no print is active. Sending {}".format(age, ", ".join(commands)))
+        for command in commands:
+            self._printer.commands(command, tags={REFRESH_TEMPERATURE_TAG})
+        return True
 
 
     def hook_gcode_queuing(self, comm_instance, phase, cmd, cmd_type, gcode, *args, **kwargs):
@@ -470,7 +588,10 @@ class PSUControl(octoprint.plugin.StartupPlugin,
                     # Not from inside the queuing hook: OctoPrint holds its send locks here.
                     threading.Thread(target=self._printer.pause_print, name="psucontrol-auto-on-pause", daemon=True).start()
 
-        if self.config['powerOffWhenIdle'] and self.isPSUOn and not self._skipIdleTimer:
+        # A stale-temperature refresh is not activity: it must not restart the idle timer or abort the heater wait.
+        refresh = REFRESH_TEMPERATURE_TAG in (kwargs.get('tags') or ())
+
+        if self.config['powerOffWhenIdle'] and self.isPSUOn and not self._skipIdleTimer and not refresh:
             if not (gcode in self._idleIgnoreCommandsArray):
                 self._waitForHeaters = False
                 self._reset_idle_timer()
@@ -792,6 +913,15 @@ class PSUControl(octoprint.plugin.StartupPlugin,
         elif event == Events.SHUTDOWN:
             self._cancel_pending_print()
             return
+        elif event == Events.CONNECTED:
+            # Don't count the time spent disconnected as a stale reading.
+            self._last_temperature_report = time.monotonic()
+            self._last_temperature_refresh = None
+            return
+        elif event == Events.DISCONNECTED:
+            # Capabilities are reported again on the next connect.
+            self._firmware_autoreports_temperature = False
+            return
         elif event == Events.CLIENT_OPENED:
             self._plugin_manager.send_plugin_message(self._identifier, dict(isPSUOn=self.isPSUOn))
             return
@@ -1064,6 +1194,8 @@ def __plugin_load__():
     global __plugin_hooks__
     __plugin_hooks__ = {
         "octoprint.comm.protocol.gcode.queuing": __plugin_implementation__.hook_gcode_queuing,
+        "octoprint.comm.protocol.temperatures.received": __plugin_implementation__.hook_temperatures_received,
+        "octoprint.comm.protocol.firmware.capabilities": __plugin_implementation__.hook_firmware_capability,
         "octoprint.plugin.softwareupdate.check_config": __plugin_implementation__.get_update_information,
         "octoprint.events.register_custom_events": __plugin_implementation__.register_custom_events,
         "octoprint.access.permissions": __plugin_implementation__.get_additional_permissions,

@@ -9,6 +9,10 @@ port and getting through the handshake takes about a second, during which
 The ``octoprint.comm.transport.serial.factory`` hook runs inside OctoPrint's
 connect thread, so sleeping there reproduces that window faithfully. The actual
 serial object is then supplied by the bundled virtual printer.
+
+It also understands one test-only command, ``M9155``: the printer stops autoreporting
+temperatures without OctoPrint seeing an ``M155``, which is the state a printer reset leaves
+behind when OctoPrint misses the reset's "start" line.
 """
 
 import os
@@ -29,7 +33,18 @@ def _factory(comm_instance, port, baudrate, read_timeout, *args, **kwargs):
     time.sleep(float(os.environ.get("SLOWVIRTUAL_CONNECT_DELAY", "1.5")))
 
     info = octoprint.plugin.plugin_manager().get_plugin_info("virtual_printer")
-    return info.implementation.virtual_printer_factory(comm_instance, "VIRTUAL", baudrate, read_timeout)
+    printer = info.implementation.virtual_printer_factory(comm_instance, "VIRTUAL", baudrate, read_timeout)
+
+    write = printer.write
+
+    def write_with_forget_autoreport(data):
+        if b"M9155" in data and printer._temperature_reporter is not None:
+            printer._temperature_reporter.cancel()
+            printer._temperature_reporter = None
+        return write(data)
+
+    printer.write = write_with_forget_autoreport
+    return printer
 
 
 def _port_names(*args, **kwargs):
