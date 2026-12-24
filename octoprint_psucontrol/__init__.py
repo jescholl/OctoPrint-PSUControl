@@ -7,8 +7,10 @@ __copyright__ = "Copyright (C) 2017 Shawn Bruce - Released under terms of the AG
 
 import octoprint.plugin
 from octoprint.events import Events
+import math
 import time
 import subprocess
+import tempfile
 import threading
 import glob
 from flask import make_response, jsonify
@@ -40,6 +42,10 @@ except (AttributeError, ValueError):
 FALLBACK_AUTOREPORT_INTERVAL = 10
 STALE_TEMPERATURE_CHECK_INTERVAL = 15
 REFRESH_TEMPERATURE_TAG = "trigger:plugin.psucontrol.refresh_stale_temperatures"
+
+# In seconds.
+POWER_USAGE_INTERVAL = 15
+POWER_USAGE_COMMAND_TIMEOUT = 30
 
 # Helper another plugin can offer to say that an interrupted print may still be resumed
 # (octoprint-power-panic does).
@@ -124,6 +130,9 @@ class PSUControl(octoprint.plugin.StartupPlugin,
             idleIgnoreHeaters = '',
             idleTimeoutWaitTemp = 50,
             idleTimeoutMaxWait = 60.0,
+            powerUsageCommand = '',
+            idlePowerThreshold = 15.0,
+            idlePowerWait = 15.0,
             staleTemperatureTimeout = 5.0,
             turnOnWhenApiUploadPrint = False,
             turnOffWhenError = False
@@ -391,6 +400,17 @@ class PSUControl(octoprint.plugin.StartupPlugin,
         if self._printer.is_printing() or self._printer.is_paused():
             return
 
+        # OctoPrint has no temperatures for a disconnected printer, which the heater wait takes for cold.
+        if self.config['powerUsageCommand'] and not self._printer.is_operational():
+            self._logger.info("Idle timeout reached after {} minute(s), but the printer is not connected. Checking its power usage prior to shutting off PSU.".format(self.config['idleTimeout']))
+            if self._wait_for_low_power_usage():
+                self.turn_psu_off()
+            else:
+                self._logger.info("Aborted PSU shut down.")
+                # Resetting a timer from its own callback does nothing, so nothing else restarts it.
+                self._start_idle_timer()
+            return
+
         self._logger.info("Idle timeout reached after {} minute(s). Turning heaters off prior to shutting off PSU.".format(self.config['idleTimeout']))
         if self._wait_for_heaters():
             self._logger.info("Heaters below temperature.")
@@ -472,6 +492,88 @@ class PSUControl(octoprint.plugin.StartupPlugin,
 
             self._logger.info("Waiting for heaters({}) before shutting off PSU...".format(', '.join(heaters_above_waittemp)))
             time.sleep(5)
+
+
+    # -- Power usage ----------------------------------------------------------------------------
+    #
+    # Connecting to ask a printer whether it is busy is not harmless: some (Prusa, for one) restart
+    # when the serial port opens. What it draws can be read without disturbing it. One low reading
+    # proves little, as heaters cycle and a nozzle that was just switched off is still hot, so the
+    # usage has to stay low for a while.
+
+    def _wait_for_low_power_usage(self):
+        self._waitForHeaters = True
+        started = time.monotonic()
+        next_reading = started
+        low_since = None
+        last_low = None
+
+        while True:
+            if not self._waitForHeaters:
+                return False
+
+            if not self.isPSUOn or self._printer.is_operational():
+                self._waitForHeaters = False
+                return False
+
+            if low_since is not None and last_low - low_since >= self.config['idlePowerWait'] * 60:
+                self._logger.info("Power usage has stayed below {}W for {} minute(s).".format(self.config['idlePowerThreshold'], self.config['idlePowerWait']))
+                self._waitForHeaters = False
+                return True
+
+            max_wait = self.config['idleTimeoutMaxWait'] * 60
+            if max_wait > 0 and time.monotonic() - started >= max_wait:
+                self._logger.warning("Power usage has not stayed below {}W for {} minute(s) after waiting {} minute(s). Shutting off PSU anyway.".format(
+                    self.config['idlePowerThreshold'], self.config['idlePowerWait'], self.config['idleTimeoutMaxWait']))
+                self._waitForHeaters = False
+                return True
+
+            if time.monotonic() >= next_reading:
+                next_reading = time.monotonic() + POWER_USAGE_INTERVAL
+                usage = self._read_power_usage()
+                if usage is not None and usage < self.config['idlePowerThreshold']:
+                    last_low = time.monotonic()
+                    if low_since is None:
+                        self._logger.info("Power usage is low ({}W).".format(usage))
+                        low_since = last_low
+                else:
+                    if low_since is not None:
+                        self._logger.info("Power usage is no longer low ({}).".format("unknown" if usage is None else "{}W".format(usage)))
+                    low_since = None
+                continue
+
+            time.sleep(min(1.0, max(0.0, next_reading - time.monotonic())))
+
+
+    def _read_power_usage(self):
+        """What the configured command prints, in watts. None if it fails or prints anything else."""
+        try:
+            # A file, not a pipe: a child the shell leaves behind would hold a pipe open past the timeout.
+            with tempfile.TemporaryFile() as output:
+                p = subprocess.Popen(self.config['powerUsageCommand'], shell=True, stdin=subprocess.DEVNULL, stdout=output)
+                try:
+                    r = p.wait(POWER_USAGE_COMMAND_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                    self._logger.warning("Power usage command timed out after {}s".format(POWER_USAGE_COMMAND_TIMEOUT))
+                    return None
+                output.seek(0)
+                text = output.read(100).decode("utf-8", "replace").strip()
+
+            if r != 0:
+                self._logger.warning("Power usage command returned {}".format(r))
+                return None
+
+            usage = float(text)
+            if not math.isfinite(usage) or usage < 0:
+                raise ValueError(text)
+            return usage
+        except ValueError:
+            self._logger.warning("Power usage command did not print a number of watts")
+        except Exception:
+            self._logger.exception("Error while reading the power usage")
+        return None
 
 
     # -- Stale temperatures ---------------------------------------------------------------------
