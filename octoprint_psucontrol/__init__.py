@@ -41,6 +41,10 @@ FALLBACK_AUTOREPORT_INTERVAL = 10
 STALE_TEMPERATURE_CHECK_INTERVAL = 15
 REFRESH_TEMPERATURE_TAG = "trigger:plugin.psucontrol.refresh_stale_temperatures"
 
+# Helper another plugin can offer to say that an interrupted print may still be resumed
+# (octoprint-power-panic does).
+RECOVERY_PENDING_HELPER = "print_recovery_pending"
+
 from octoprint.access.permissions import Permissions
 
 try:
@@ -667,8 +671,11 @@ class PSUControl(octoprint.plugin.StartupPlugin,
             self.check_psu_state()
 
             if self.config['connectOnPowerOn'] and self._printer.is_closed_or_error():
-                self._connect_printer()
-                time.sleep(0.1)
+                if self._print_recovery_pending():
+                    self._logger.info("An interrupted print may still be resumed. Leaving the connection to the plugin handling it")
+                else:
+                    self._connect_printer()
+                    time.sleep(0.1)
 
             if not self._printer.is_closed_or_error():
                 self._printer.script("psucontrol_post_on", must_be_set=False)
@@ -744,6 +751,24 @@ class PSUControl(octoprint.plugin.StartupPlugin,
 
     def _connect_printer(self):
         self._printer.connect()
+
+
+    def _print_recovery_pending(self):
+        """True if another plugin reports an interrupted print that may still be resumed.
+
+        Connecting restarts some printers, which can spoil a recovery their firmware is holding.
+        """
+        for identifier in list(self._plugin_manager.enabled_plugins):
+            helper = (self._plugin_manager.get_helpers(identifier, RECOVERY_PENDING_HELPER) or {}).get(RECOVERY_PENDING_HELPER)
+            if not callable(helper):
+                continue
+            try:
+                if helper():
+                    return True
+            except Exception:
+                self._logger.exception("{}.{} failed. Assuming a print can be resumed".format(identifier, RECOVERY_PENDING_HELPER))
+                return True
+        return False
 
 
     # -- Upload and print ---------------------------------------------------------------------
@@ -823,6 +848,12 @@ class PSUControl(octoprint.plugin.StartupPlugin,
 
     def _upload_print_worker(self, pending):
         try:
+            if pending is not None and self._print_recovery_pending():
+                # The unfinished part is probably still on the bed.
+                self._logger.warning("An interrupted print may still be resumed. Resume or discard it first. Not starting {}".format(pending['path']))
+                self._cancel_pending_print()
+                return
+
             if not self.isPSUOn:
                 self._logger.info("Print requested by API upload while PSU is off. Turning PSU On")
                 self.turn_psu_on()

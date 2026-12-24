@@ -57,6 +57,7 @@ class OctoPrintEnv:
         self.basedir = tmp_path / "octoprint"
         self.basedir.mkdir()
         self.flag = tmp_path / "psu_on"
+        self.recovery_flag = tmp_path / "recovery_pending"  # see support/fakerecovery.py
         self.port = _free_port()
         self.base = "http://127.0.0.1:%d" % self.port
         self.proc = None
@@ -110,9 +111,10 @@ class OctoPrintEnv:
     def _spawn(self):
         plugins_dir = self.basedir / "plugins"
         plugins_dir.mkdir(exist_ok=True)
-        shutil.copy(os.path.join(HERE, "support", "slowvirtual.py"), plugins_dir / "slowvirtual.py")
+        for plugin in ("slowvirtual.py", "fakerecovery.py"):
+            shutil.copy(os.path.join(HERE, "support", plugin), plugins_dir / plugin)
 
-        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        env = dict(os.environ, PYTHONUNBUFFERED="1", FAKE_RECOVERY_FLAG=str(self.recovery_flag))
         if self.connect_delay is not None:
             env["SLOWVIRTUAL_CONNECT_DELAY"] = str(self.connect_delay)
         self.stdout = open(self.basedir / "stdout.log", "w")
