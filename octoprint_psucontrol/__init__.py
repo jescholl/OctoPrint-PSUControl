@@ -47,6 +47,9 @@ REFRESH_TEMPERATURE_TAG = "trigger:plugin.psucontrol.refresh_stale_temperatures"
 POWER_USAGE_INTERVAL = 15
 POWER_USAGE_COMMAND_TIMEOUT = 30
 
+# How long a switched-off PSU may take to be sensed as off, in seconds, on top of two polls.
+PSU_OFF_GRACE = 20
+
 # Helper another plugin can offer to say that an interrupted print may still be resumed
 # (octoprint-power-panic does).
 RECOVERY_PENDING_HELPER = "print_recovery_pending"
@@ -404,7 +407,7 @@ class PSUControl(octoprint.plugin.StartupPlugin,
         if self.config['powerUsageCommand'] and not self._printer.is_operational():
             self._logger.info("Idle timeout reached after {} minute(s), but the printer is not connected. Checking its power usage prior to shutting off PSU.".format(self.config['idleTimeout']))
             if self._wait_for_low_power_usage():
-                self.turn_psu_off()
+                self._switch_off_when_idle()
             else:
                 self._logger.info("Aborted PSU shut down.")
                 # Resetting a timer from its own callback does nothing, so nothing else restarts it.
@@ -414,9 +417,30 @@ class PSUControl(octoprint.plugin.StartupPlugin,
         self._logger.info("Idle timeout reached after {} minute(s). Turning heaters off prior to shutting off PSU.".format(self.config['idleTimeout']))
         if self._wait_for_heaters():
             self._logger.info("Heaters below temperature.")
-            self.turn_psu_off()
+            self._switch_off_when_idle()
         else:
             self._logger.info("Aborted PSU shut down due to activity.")
+
+
+    def _switch_off_when_idle(self):
+        self.turn_psu_off()
+
+        # Without sensing, the PSU is assumed to have done as it was told.
+        if self.config['sensingMethod'] not in ('GPIO', 'SYSTEM', 'PLUGIN'):
+            return
+
+        if not self._wait_for_sensed_psu_off():
+            self._logger.warning("PSU still reported on after switching it off. Trying again after another {} idle minute(s).".format(self.config['idleTimeout']))
+            # Only a change of the sensed state starts the timer, and there was none.
+            self._start_idle_timer()
+
+
+    def _wait_for_sensed_psu_off(self):
+        with self._psu_state_polled:
+            return self._psu_state_polled.wait_for(
+                lambda: not self.isPSUOn,
+                timeout=2 * self.config['sensePollingInterval'] + PSU_OFF_GRACE
+            )
 
 
     def _wait_for_heaters(self):
