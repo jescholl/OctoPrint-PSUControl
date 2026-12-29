@@ -19,6 +19,7 @@ import platform
 from octoprint.util import fqfn
 from octoprint.settings import valid_boolean_trues
 from . import cli
+from . import end_gcode
 
 try:
     import periphery
@@ -88,6 +89,7 @@ class PSUControl(octoprint.plugin.StartupPlugin,
         self._autoOnFailed = False
         self._idleTimer = None
         self._waitForHeaters = False
+        self._last_file_command = None  # (command, file position after it)
         self._skipIdleTimer = False
         self._configuredGPIOPins = {}
         self._noSensing_isPSUOn = False
@@ -400,8 +402,13 @@ class PSUControl(octoprint.plugin.StartupPlugin,
         if self._waitForHeaters:
             return
 
-        if self._printer.is_printing() or self._printer.is_paused():
+        if self._printer.is_paused():
             return
+
+        if self._printer.is_printing():
+            if not self._print_stuck_after_last_move():
+                return
+            self._logger.info("The print is stuck on '{}' with nothing left to print. Treating it as finished.".format(self._last_file_command[0]))
 
         # OctoPrint has no temperatures for a disconnected printer, which the heater wait takes for cold.
         if self.config['powerUsageCommand'] and not self._printer.is_operational():
@@ -420,6 +427,38 @@ class PSUControl(octoprint.plugin.StartupPlugin,
             self._switch_off_when_idle()
         else:
             self._logger.info("Aborted PSU shut down due to activity.")
+
+
+    def hook_gcode_sent(self, comm_instance, phase, cmd, cmd_type, gcode, *args, **kwargs):
+        for tag in kwargs.get('tags') or ():
+            if tag.startswith("filepos:"):
+                self._last_file_command = (cmd, int(tag[len("filepos:"):]))
+                return
+
+
+    def _print_stuck_after_last_move(self):
+        """True if the running print has nothing left to do that matters to the part.
+
+        A command in the end G-code that never completes (a failed filament unload, for example) leaves
+        OctoPrint printing forever. In any doubt the print counts as active.
+        """
+        last = self._last_file_command
+        if last is None:
+            return False
+
+        command, pos = last
+        try:
+            data = self._printer.get_current_data()
+            job = data["job"]["file"]
+            # Otherwise more was read than sent, or the command is from an earlier print.
+            if job["origin"] != "local" or data["progress"]["filepos"] != pos:
+                return False
+            if not end_gcode.is_harmless(command):
+                return False
+            return end_gcode.nothing_left(self._file_manager.path_on_disk("local", job["path"]), pos)
+        except Exception:
+            self._logger.exception("Could not check what is left of the print. Assuming it is active")
+            return False
 
 
     def _switch_off_when_idle(self):
@@ -1351,6 +1390,7 @@ def __plugin_load__():
     global __plugin_hooks__
     __plugin_hooks__ = {
         "octoprint.comm.protocol.gcode.queuing": __plugin_implementation__.hook_gcode_queuing,
+        "octoprint.comm.protocol.gcode.sent": __plugin_implementation__.hook_gcode_sent,
         "octoprint.comm.protocol.temperatures.received": __plugin_implementation__.hook_temperatures_received,
         "octoprint.comm.protocol.firmware.capabilities": __plugin_implementation__.hook_firmware_capability,
         "octoprint.plugin.softwareupdate.check_config": __plugin_implementation__.get_update_information,

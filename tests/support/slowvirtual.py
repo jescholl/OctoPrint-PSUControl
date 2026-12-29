@@ -13,9 +13,13 @@ serial object is then supplied by the bundled virtual printer.
 It also understands one test-only command, ``M9155``: the printer stops autoreporting
 temperatures without OctoPrint seeing an ``M155``, which is the state a printer reset leaves
 behind when OctoPrint misses the reset's "start" line.
+
+``M702`` (filament unload) never completes: the printer stops answering and only reports that it waits for a person,
+as a Prusa MMU does after a failed unload.
 """
 
 import os
+import threading
 import time
 
 import octoprint.plugin
@@ -36,12 +40,25 @@ def _factory(comm_instance, port, baudrate, read_timeout, *args, **kwargs):
     printer = info.implementation.virtual_printer_factory(comm_instance, "VIRTUAL", baudrate, read_timeout)
 
     write = printer.write
+    stuck = threading.Event()
 
     def write_with_forget_autoreport(data):
         if b"M9155" in data and printer._temperature_reporter is not None:
             printer._temperature_reporter.cancel()
             printer._temperature_reporter = None
+        if stuck.is_set():
+            return len(data)
+        if b"M702" in data:
+            stuck.set()
+            printer._sendWait = False  # OctoPrint takes a "wait" as permission to go on
+            threading.Thread(target=wait_for_user, daemon=True).start()
+            return len(data)
         return write(data)
+
+    def wait_for_user():
+        while printer.outgoing is not None:
+            printer._send("echo:busy: paused for user")
+            time.sleep(1)
 
     printer.write = write_with_forget_autoreport
     return printer
