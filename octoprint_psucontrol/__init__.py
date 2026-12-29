@@ -51,6 +51,12 @@ POWER_USAGE_COMMAND_TIMEOUT = 30
 # How long a switched-off PSU may take to be sensed as off, in seconds, on top of two polls.
 PSU_OFF_GRACE = 20
 
+# A paused print is only called cold on temperatures younger than this, in seconds.
+PAUSED_TEMPERATURE_MAX_AGE = 60
+
+# How long cancelling a paused print may take before its PSU is switched off anyway, in seconds.
+CANCEL_TIMEOUT = 30
+
 # Helper another plugin can offer to say that an interrupted print may still be resumed
 # (octoprint-power-panic does).
 RECOVERY_PENDING_HELPER = "print_recovery_pending"
@@ -90,6 +96,7 @@ class PSUControl(octoprint.plugin.StartupPlugin,
         self._idleTimer = None
         self._waitForHeaters = False
         self._last_file_command = None  # (command, file position after it)
+        self._bed_heated_when_paused = False
         self._skipIdleTimer = False
         self._configuredGPIOPins = {}
         self._noSensing_isPSUOn = False
@@ -403,6 +410,13 @@ class PSUControl(octoprint.plugin.StartupPlugin,
             return
 
         if self._printer.is_paused():
+            if self._paused_print_went_cold():
+                self._logger.info("The print is paused, but its heaters were switched off and have cooled down. Cancelling it and shutting off PSU.")
+                self._cancel_paused_print()
+                self._switch_off_when_idle()
+            else:
+                # Nothing else restarts the timer during a pause, and the heaters may go off later.
+                self._start_idle_timer()
             return
 
         if self._printer.is_printing():
@@ -427,6 +441,64 @@ class PSUControl(octoprint.plugin.StartupPlugin,
             self._switch_off_when_idle()
         else:
             self._logger.info("Aborted PSU shut down due to activity.")
+
+
+    def _heater_targets_and_temperatures(self):
+        """(target, actual) by name, without ignored heaters and sensors that can't be set."""
+        return {
+            heater: (entry.get("target"), entry.get("actual"))
+            for heater, entry in self._printer.get_current_temperatures().items()
+            if heater not in self._idleIgnoreHeatersArray and entry.get("target") is not None
+        }
+
+
+    def _on_print_paused(self):
+        try:
+            target, _ = self._heater_targets_and_temperatures().get("bed", (0, None))
+            self._bed_heated_when_paused = float(target) > 0
+        except Exception:
+            self._logger.exception("Could not read the bed temperature. Keeping the PSU on during this pause")
+            self._bed_heated_when_paused = False
+        # The timer may have run out earlier in the print.
+        self._reset_idle_timer()
+
+
+    def _paused_print_went_cold(self):
+        """True if the bed was heated when the print paused, and every heater is now off and cool.
+
+        Firmware that doesn't know about the pause switches the heaters off after a while (Prusa's safety
+        timer, for example), and the part then usually comes loose. A pause that keeps the bed hot, or a
+        print that never heated it, can still be resumed. In any doubt the print counts as resumable.
+        """
+        if not self._bed_heated_when_paused:
+            return False
+        if time.monotonic() - self._last_temperature_report > PAUSED_TEMPERATURE_MAX_AGE:
+            return False
+        try:
+            heaters = self._heater_targets_and_temperatures()
+            return "bed" in heaters and all(
+                float(target) == 0 and float(actual) <= self.config['idleTimeoutWaitTemp']
+                for target, actual in heaters.values()
+            )
+        except Exception:
+            self._logger.exception("Could not check the heaters of the paused print. Assuming it can be resumed")
+            return False
+
+
+    def _cancel_paused_print(self):
+        """Cancel first: OctoPrint reports nothing when a paused print loses its connection.
+
+        A printer that waits for a button press answers nothing, so the cancel may never complete. Losing the
+        connection while cancelling does end the print as failed.
+        """
+        self._printer.cancel_print(tags={"source:plugin", "plugin:psucontrol"})
+
+        deadline = time.monotonic() + CANCEL_TIMEOUT
+        while self._printer.is_cancelling():
+            if time.monotonic() >= deadline:
+                self._logger.warning("The printer did not answer the cancel within {}s. Shutting off PSU anyway.".format(CANCEL_TIMEOUT))
+                return
+            time.sleep(0.5)
 
 
     def hook_gcode_sent(self, comm_instance, phase, cmd, cmd_type, gcode, *args, **kwargs):
@@ -1108,6 +1180,9 @@ class PSUControl(octoprint.plugin.StartupPlugin,
             return
         elif event == Events.SHUTDOWN:
             self._cancel_pending_print()
+            return
+        elif event == Events.PRINT_PAUSED:
+            self._on_print_paused()
             return
         elif event == Events.CONNECTED:
             # Don't count the time spent disconnected as a stale reading.
